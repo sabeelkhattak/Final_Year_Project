@@ -21,7 +21,11 @@ MAX_COLOR_CHANNEL_SPREAD = float(os.getenv("MAX_COLOR_CHANNEL_SPREAD", "0.12"))
 MIN_GRAYSCALE_CONTRAST = float(os.getenv("MIN_GRAYSCALE_CONTRAST", "0.06"))
 MAX_GRAYSCALE_MEAN = float(os.getenv("MAX_GRAYSCALE_MEAN", "0.85"))
 MIN_DARK_PIXEL_RATIO = float(os.getenv("MIN_DARK_PIXEL_RATIO", "0.08"))
+MIN_LUNG_CONTRAST = float(os.getenv("MIN_LUNG_CONTRAST", "0.02"))
+MIN_SYMMETRY_SCORE = float(os.getenv("MIN_SYMMETRY_SCORE", "0.70"))
+MIN_LUNG_DARK_RATIO = float(os.getenv("MIN_LUNG_DARK_RATIO", "0.15"))
 NON_XRAY_MESSAGE = "Image is not a chest X-ray. Please capture a clear lung X-ray image."
+NOT_CHEST_XRAY_MESSAGE = "Image does not appear to be a chest X-ray. Please upload a frontal chest X-ray."
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
@@ -83,6 +87,53 @@ def is_probably_lung_xray(image_path: Path) -> bool:
     return not (very_colorful or very_bright_flat)
 
 
+def has_chest_xray_structure(image_path: Path) -> bool:
+    """Check whether the grayscale image exhibits the spatial intensity
+    pattern typical of a frontal (PA/AP) chest X-ray:
+      - bilateral dark lung fields on the left and right
+      - brighter mediastinal stripe in the centre
+      - reasonable left-right symmetry
+    Returns False for other body-part X-rays (hand, knee, skull, spine, etc.).
+    """
+    try:
+        with Image.open(image_path) as image:
+            gray = image.convert("L").resize((128, 128))
+            px = np.asarray(gray, dtype=np.float32) / 255.0
+    except (UnidentifiedImageError, OSError):
+        return False
+
+    h, w = px.shape
+
+    # 1. Horizontal intensity profile in the middle rows (25%-75%)
+    #    Chest X-rays show darker sides (lungs) and a brighter centre
+    #    (mediastinum / spine).
+    mid_rows = px[h // 4 : 3 * h // 4, :]
+    col_profile = mid_rows.mean(axis=0)
+
+    left_lung = col_profile[w // 6 : w // 3].mean()
+    mediastinum = col_profile[2 * w // 5 : 3 * w // 5].mean()
+    right_lung = col_profile[2 * w // 3 : 5 * w // 6].mean()
+
+    lung_contrast = min(mediastinum - left_lung, mediastinum - right_lung)
+
+    # 2. Left-right symmetry (chest anatomy is roughly symmetrical)
+    left_half = px[:, :w // 2]
+    right_half = np.fliplr(px[:, w - w // 2 :])
+    min_cols = min(left_half.shape[1], right_half.shape[1])
+    symmetry = 1.0 - float(np.mean(np.abs(
+        left_half[:, :min_cols] - right_half[:, :min_cols]
+    )))
+
+    # 3. Dark-region ratio (lung fields should occupy a meaningful area)
+    dark_ratio = float((px < 0.35).mean())
+
+    return (
+        lung_contrast > MIN_LUNG_CONTRAST
+        and symmetry > MIN_SYMMETRY_SCORE
+        and dark_ratio > MIN_LUNG_DARK_RATIO
+    )
+
+
 def predict_image(image_path: Path) -> tuple[str, float]:
     preprocessed_image = preprocess_image(image_path)
     prediction = model.predict(preprocessed_image, verbose=0)
@@ -123,6 +174,9 @@ def predict_route():
         uploaded_file.save(image_path)
         if not is_probably_lung_xray(image_path):
             return jsonify({"error": "invalid_image", "message": NON_XRAY_MESSAGE}), 422
+
+        if not has_chest_xray_structure(image_path):
+            return jsonify({"error": "not_chest_xray", "message": NOT_CHEST_XRAY_MESSAGE}), 422
 
         result, probability = predict_image(image_path)
         return jsonify({"prediction": result, "probability": probability}), 200
