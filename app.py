@@ -21,9 +21,12 @@ MAX_COLOR_CHANNEL_SPREAD = float(os.getenv("MAX_COLOR_CHANNEL_SPREAD", "0.12"))
 MIN_GRAYSCALE_CONTRAST = float(os.getenv("MIN_GRAYSCALE_CONTRAST", "0.06"))
 MAX_GRAYSCALE_MEAN = float(os.getenv("MAX_GRAYSCALE_MEAN", "0.85"))
 MIN_DARK_PIXEL_RATIO = float(os.getenv("MIN_DARK_PIXEL_RATIO", "0.08"))
-MIN_LUNG_CONTRAST = float(os.getenv("MIN_LUNG_CONTRAST", "0.02"))
-MIN_SYMMETRY_SCORE = float(os.getenv("MIN_SYMMETRY_SCORE", "0.70"))
-MIN_LUNG_DARK_RATIO = float(os.getenv("MIN_LUNG_DARK_RATIO", "0.15"))
+MIN_LUNG_CONTRAST = float(os.getenv("MIN_LUNG_CONTRAST", "0.04"))
+MIN_SYMMETRY_SCORE = float(os.getenv("MIN_SYMMETRY_SCORE", "0.78"))
+MIN_LUNG_DARK_RATIO = float(os.getenv("MIN_LUNG_DARK_RATIO", "0.18"))
+MAX_LUNG_DARK_RATIO = float(os.getenv("MAX_LUNG_DARK_RATIO", "0.75"))
+MIN_ASPECT_RATIO = float(os.getenv("MIN_ASPECT_RATIO", "0.60"))
+MAX_ASPECT_RATIO = float(os.getenv("MAX_ASPECT_RATIO", "1.65"))
 NON_XRAY_MESSAGE = "Image is not a chest X-ray. Please capture a clear lung X-ray image."
 NOT_CHEST_XRAY_MESSAGE = "Image does not appear to be a chest X-ray. Please upload a frontal chest X-ray."
 
@@ -46,6 +49,10 @@ def is_probably_lung_xray(image_path: Path) -> bool:
         with Image.open(image_path) as image:
             width, height = image.size
             if width < MIN_IMAGE_SIDE or height < MIN_IMAGE_SIDE:
+                return False
+
+            aspect_ratio = width / float(height)
+            if aspect_ratio < MIN_ASPECT_RATIO or aspect_ratio > MAX_ASPECT_RATIO:
                 return False
 
             image.thumbnail((256, 256))
@@ -93,6 +100,8 @@ def has_chest_xray_structure(image_path: Path) -> bool:
       - bilateral dark lung fields on the left and right
       - brighter mediastinal stripe in the centre
       - reasonable left-right symmetry
+      - realistic lung dark region occupancy
+      - diaphragm/abdomen brightness contrast at bottom
     Returns False for other body-part X-rays (hand, knee, skull, spine, etc.).
     """
     try:
@@ -104,19 +113,19 @@ def has_chest_xray_structure(image_path: Path) -> bool:
 
     h, w = px.shape
 
-    # 1. Horizontal intensity profile in the middle rows (25%-75%)
-    #    Chest X-rays show darker sides (lungs) and a brighter centre
+    # 1. Horizontal intensity profile in the middle rows (20%-75%)
+    #    Chest X-rays show darker lung regions (left/right) and a brighter centre
     #    (mediastinum / spine).
-    mid_rows = px[h // 4 : 3 * h // 4, :]
+    mid_rows = px[h // 5 : 3 * h // 4, :]
     col_profile = mid_rows.mean(axis=0)
 
-    left_lung = col_profile[w // 6 : w // 3].mean()
-    mediastinum = col_profile[2 * w // 5 : 3 * w // 5].mean()
-    right_lung = col_profile[2 * w // 3 : 5 * w // 6].mean()
+    left_lung = col_profile[w // 6 : 3 * w // 8].mean()
+    mediastinum = col_profile[3 * w // 8 : 5 * w // 8].mean()
+    right_lung = col_profile[5 * w // 8 : 5 * w // 6].mean()
 
     lung_contrast = min(mediastinum - left_lung, mediastinum - right_lung)
 
-    # 2. Left-right symmetry (chest anatomy is roughly symmetrical)
+    # 2. Left-right symmetry (chest anatomy is bilaterally symmetric)
     left_half = px[:, :w // 2]
     right_half = np.fliplr(px[:, w - w // 2 :])
     min_cols = min(left_half.shape[1], right_half.shape[1])
@@ -124,13 +133,29 @@ def has_chest_xray_structure(image_path: Path) -> bool:
         left_half[:, :min_cols] - right_half[:, :min_cols]
     )))
 
-    # 3. Dark-region ratio (lung fields should occupy a meaningful area)
+    # 3. Dark-region ratio (lung fields occupy between 18% and 75% of image)
     dark_ratio = float((px < 0.35).mean())
+
+    # 4. Vertical profile check (Diaphragm contrast)
+    #    In frontal chest X-rays, lower abdomen/diaphragm (bottom 20%) is brighter
+    #    or equal to upper lung fields. Lungs are darker than lower abdominal tissue.
+    top_and_mid_dark = px[: 3 * h // 4, :].mean()
+    bottom_bright = px[4 * h // 5 :, :].mean()
+    diaphragm_diff = bottom_bright - top_and_mid_dark
+
+    # 5. Border pitch-black ratio (hand/knee X-rays have vast pitch-black background)
+    border_pixels = np.concatenate([px[:8, :].flatten(), px[-8:, :].flatten(), px[:, :8].flatten(), px[:, -8:].flatten()])
+    pitch_black_border_ratio = float((border_pixels < 0.08).mean())
+
+    # Hand/extremity X-rays typically have >85% pitch black border pixels
+    if pitch_black_border_ratio > 0.88:
+        return False
 
     return (
         lung_contrast > MIN_LUNG_CONTRAST
         and symmetry > MIN_SYMMETRY_SCORE
-        and dark_ratio > MIN_LUNG_DARK_RATIO
+        and MIN_LUNG_DARK_RATIO <= dark_ratio <= MAX_LUNG_DARK_RATIO
+        and diaphragm_diff > -0.15
     )
 
 
